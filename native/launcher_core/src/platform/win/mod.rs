@@ -18,6 +18,7 @@ use ::windows::{
 
 mod launch_log;
 mod antigravity;
+mod codex_package;
 #[cfg(test)]
 mod log_tests;
 mod process;
@@ -329,6 +330,17 @@ fn launch_inner(dir: &Path, mut s: Settings, log: &mut launch_log::LaunchLog) ->
 pub fn execute(command: &str, payload: Value) -> Result<Value, String> {
     let _runtime = Runtime::new()?;
     let dir = data_directory()?;
+    // Keep the UI and non-Codex clients independent of Store registration.
+    if codex_package::is_operation(command) && process::unpackaged_host() && codex_package::is_runner() {
+        let s = settings(&payload, &dir)?;
+        if target::for_launch(&s.executable)?.package.is_some() {
+            return codex_package::run(&dir, command, payload);
+        }
+    }
+    execute_here(dir, command, payload)
+}
+
+fn execute_here(dir: PathBuf, command: &str, payload: Value) -> Result<Value, String> {
     match command {
         "network_info" => network_info(),
         "bootstrap" => Ok(json!({"settings":load_migrated(&dir)?,"zones":zones(),"localZone":"UTC","detected":discover(),"platform":"windows","settingsPath":dir.join("settings.json")})),

@@ -79,7 +79,9 @@ K3.2 增加托管查询的握手目录核对：服务报告的目录缺失、不
 
 Windows 启动器会在建立 Dart 运行环境前清除自身继承的 `TZ`，使“本地时间”使用 Windows 系统时区。给新启动目标客户端设置的所选时区仍独立生效；本修复不修改系统时区或已经运行的 Codex。
 
-Windows 版 0.2.3 内置 MSIX 包身份兼容引导，直接双击 `codex_timezone.exe` 即可，无需额外 CMD/PS1。启动器在普通桌面环境启动后重新发现当前注册的 Codex 包，通过 Windows 自带 PowerShell 的 `Invoke-CommandInDesktopPackage` 进入正确包身份，再显示原界面。不会请求管理员权限、改写包权限或关闭正在运行的 Codex。内部交接验证包版本和应用身份，失败或超时会停止重试并记录原因。
+Windows 版可直接双击 `codex_timezone.exe`。界面以普通桌面程序启动，只有启动、检查或修复 Microsoft Store 版 Codex 时，才通过 Windows 的 `Invoke-CommandInDesktopPackage` 为本次操作建立并核验包身份。安装路径随 Store 更新重新发现。正常启动不会请求管理员权限或关闭正在运行的客户端。
+
+选择时区后，点击“启动 Antigravity”。启动器会检查已有实例，向新进程传入所选 `TZ`，去掉继承的 `CODEX_*` 变量，在执行前确认没有继承程序包和应用 ID。已运行的窗口需要正常退出后再启动。验收时，在单独的发行目录同时传入 `--isolated-instance --isolated-antigravity`，可用该目录下的 `data/antigravity-test-profile` 测试，正常启动不传入配置目录参数。
 
 该兼容路径针对 Windows 更新后直接创建 Store 客户端进程返回“拒绝访问（错误 5）”的情况。这个错误本身不证明权限损坏，请勿因此重复修改 ACL。微软将上述命令定义为调试接口，其上下文不与正式应用激活完全等同；未来系统或客户端更新后仍应复检。
 

@@ -19,6 +19,8 @@ type Handle = *mut c_void;
 const NO_PACKAGE: i32 = 15700;
 const NO_APPLICATION: i32 = 15703;
 const WAIT_TIMEOUT: u32 = 258;
+const PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY: usize = 0x20012;
+const BREAKAWAY_ENABLE_PROCESS_TREE: u32 = 1;
 
 #[repr(C)]
 #[derive(Default)]
@@ -76,6 +78,7 @@ extern "system" {
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     fn GetPackageFullName(process: Handle, length: *mut u32, value: *mut u16) -> i32;
+    fn GetCurrentProcess() -> Handle;
     fn GetApplicationUserModelId(process: Handle, length: *mut u32, value: *mut u16) -> i32;
     fn CompareStringOrdinal(
         a: *const u16,
@@ -162,9 +165,16 @@ fn quoted(value: &OsStr, output: &mut Vec<u16>) -> Result<(), String> {
 fn child_environment(
     variables: impl Iterator<Item = (OsString, OsString)>,
     timezone: &str,
+    standalone: bool,
 ) -> Result<Vec<u16>, String> {
     let mut entries: Vec<(Vec<u16>, Vec<u16>)> = variables
         .filter(|(key, _)| {
+            if standalone
+                && key.as_encoded_bytes().get(..6)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"CODEX_"))
+            {
+                return false;
+            }
             !["TZ", "ELECTRON_RUN_AS_NODE"]
                 .iter()
                 .any(|name| key.eq_ignore_ascii_case(name))
@@ -199,17 +209,18 @@ fn child_environment(
 
 struct Attributes(Vec<usize>);
 impl Attributes {
-    fn handle_list(handle: &Handle) -> Result<Self, String> {
+    fn for_child(handle: &Handle, desktop_policy: Option<&u32>) -> Result<Self, String> {
+        let count = 1 + u32::from(desktop_policy.is_some());
         let mut size = 0;
         unsafe {
-            InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size);
+            InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut size);
         }
         if size == 0 {
             return Err(os_error("无法初始化子进程句柄列表"));
         }
         let mut storage = vec![0; size.div_ceil(size_of::<usize>())];
         if unsafe {
-            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 1, 0, &mut size)
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut size)
         } == 0
         {
             return Err(os_error("无法初始化子进程句柄列表"));
@@ -228,6 +239,21 @@ impl Attributes {
         } == 0
         {
             return Err(os_error("无法限制子进程继承句柄"));
+        }
+        if let Some(policy) = desktop_policy {
+            if unsafe {
+                UpdateProcThreadAttribute(
+                    result.0.as_mut_ptr().cast(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY,
+                    (policy as *const u32).cast(),
+                    size_of::<u32>(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            } == 0 {
+                return Err(os_error("无法设置独立桌面进程策略"));
+            }
         }
         Ok(result)
     }
@@ -266,6 +292,20 @@ fn query(process: Handle, function: IdentityQuery) -> (i32, Option<String>) {
         .position(|&unit| unit == 0)
         .unwrap_or(buffer.len());
     (0, Some(String::from_utf16_lossy(&buffer[..end])))
+}
+
+pub(super) fn unpackaged_host() -> bool {
+    query(unsafe { GetCurrentProcess() }, GetPackageFullName).0 == NO_PACKAGE
+}
+
+fn require_standalone(observed: &ObservedIdentity) -> Result<(), String> {
+    if observed.package_error == NO_PACKAGE && observed.app_id_error == NO_APPLICATION {
+        return Ok(());
+    }
+    Err(format!(
+        "无法确认 Antigravity 独立应用身份（Windows {} / AppId {}），已阻止启动。",
+        observed.package_error, observed.app_id_error
+    ))
 }
 
 pub(super) fn require_identity(
@@ -307,6 +347,27 @@ impl Child {
         arguments: &[OsString],
         timezone: &str,
     ) -> Result<Self, String> {
+        Self::create(executable, arguments, timezone, false)
+    }
+
+    pub fn standalone(
+        executable: &Path,
+        arguments: &[OsString],
+        timezone: &str,
+    ) -> Result<Self, String> {
+        // An ordinary desktop parent needs no policy. A packaged parent (e.g.
+        // a launcher started from Codex) must not pass its identity to Electron.
+        let child = Self::create(executable, arguments, timezone, true)?;
+        require_standalone(&child.identity())?;
+        Ok(child)
+    }
+
+    fn create(
+        executable: &Path,
+        arguments: &[OsString],
+        timezone: &str,
+        standalone: bool,
+    ) -> Result<Self, String> {
         let program = launch_path(executable);
         let application = wide(&program)?;
         let mut command = Vec::new();
@@ -317,7 +378,7 @@ impl Child {
         }
         command.push(0);
         let directory = wide(&launch_path(executable.parent().ok_or("客户端目录无效")?))?;
-        let environment = child_environment(std::env::vars_os(), timezone)?;
+        let environment = child_environment(std::env::vars_os(), timezone, standalone)?;
         let null = OpenOptions::new()
             .read(true)
             .write(true)
@@ -327,7 +388,8 @@ impl Child {
         if unsafe { SetHandleInformation(null_handle, 1, 1) } == 0 {
             return Err(os_error("无法准备客户端输入输出句柄"));
         }
-        let mut attributes = Attributes::handle_list(&null_handle)?;
+        let policy = (standalone && !unpackaged_host()).then_some(BREAKAWAY_ENABLE_PROCESS_TREE);
+        let mut attributes = Attributes::for_child(&null_handle, policy.as_ref())?;
         let startup = StartupInfoEx {
             startup: StartupInfo {
                 cb: size_of::<StartupInfoEx>() as u32,
@@ -496,11 +558,26 @@ mod tests {
         ]
         .into_iter()
         .map(|(key, value)| (key.into(), value.into()));
-        let block = child_environment(variables, "Asia/Shanghai").unwrap();
+        let block = child_environment(variables, "Asia/Shanghai", false).unwrap();
         assert_eq!(
             String::from_utf16(&block).unwrap(),
             "A=first\0TZ=Asia/Shanghai\0z=last\0\0"
         );
+    }
+
+    #[test]
+    fn standalone_environment_keeps_timezone_and_excludes_codex_context() {
+        let vars = [
+            ("Codex_THREAD_ID", "test"),
+            ("Path", "existing"),
+            ("tz", "old"),
+            ("ELECTRON_RUN_AS_NODE", "1"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()));
+        let clean = child_environment(vars.clone().into_iter(), "America/Los_Angeles", true).unwrap();
+        assert_eq!(String::from_utf16(&clean).unwrap(), "Path=existing\0TZ=America/Los_Angeles\0\0");
+        let normal = child_environment(vars.into_iter(), "Asia/Shanghai", false).unwrap();
+        assert!(String::from_utf16(&normal).unwrap().contains("Codex_THREAD_ID=test\0"));
     }
 
     #[test]
@@ -534,6 +611,38 @@ mod tests {
         assert!(require_identity(Some(&expected), &observed).is_err());
         observed.package_full_name = Some("package".into());
         assert!(require_identity(Some(&expected), &observed).is_ok());
+    }
+
+    #[test]
+    fn standalone_identity_rejects_inherited_or_unknown_package() {
+        let mut observed = ObservedIdentity {
+            package_error: NO_PACKAGE,
+            package_full_name: None,
+            app_id_error: NO_APPLICATION,
+            app_user_model_id: None,
+        };
+        require_standalone(&observed).unwrap();
+        observed.app_id_error = 5;
+        assert!(require_standalone(&observed).is_err());
+        observed.app_id_error = 0;
+        observed.app_user_model_id = Some("OpenAI.Codex_2p2nqsd0c76g0!App".into());
+        assert!(require_standalone(&observed).is_err());
+        observed.package_error = 0;
+        observed.package_full_name = Some("OpenAI.Codex_fixture".into());
+        assert!(require_standalone(&observed).is_err());
+    }
+
+    #[test]
+    fn standalone_child_has_no_package_even_in_packaged_test_host() {
+        let mut child = Child::standalone(
+            &std::env::current_exe().unwrap(),
+            &["--list".into()],
+            "Etc/UTC",
+        )
+        .unwrap();
+        require_standalone(&child.identity()).unwrap();
+        child.resume().unwrap();
+        assert_eq!(child.exit_within(10000).unwrap(), Some(0));
     }
 
     #[test]

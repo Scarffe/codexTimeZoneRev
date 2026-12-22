@@ -23,7 +23,11 @@ int main() {
       IsCodexIdentity(L"OpenAI.Codex_1.0_x64__other", app)) return 5;
   if (!IsInternalArgument(L"--codex-context-child=x") ||
       !IsInternalArgument(L"--codex-context-token=x") ||
+      !IsInternalArgument(L"--codex-operation=x") ||
       IsInternalArgument(L"--solid-background")) return 6;
+  if (Prepare({}) != -1 || Prepare({L"--preview"}) != -1 ||
+      Prepare({L"--desktop-monitor"}) != -1 || Prepare({L"--isolated-instance"}) != -1)
+    return 7;
   std::cout << "Bootstrap quoting, identity and internal-argument contracts passed\n";
   return 0;
 }

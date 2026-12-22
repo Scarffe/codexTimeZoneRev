@@ -11,6 +11,7 @@ namespace package_context {
 namespace {
 constexpr wchar_t kChild[] = L"--codex-context-child=";
 constexpr wchar_t kToken[] = L"--codex-context-token=";
+constexpr wchar_t kOperation[] = L"--codex-operation=";
 constexpr wchar_t kApp[] = L"OpenAI.Codex_2p2nqsd0c76g0!App";
 using Path = std::filesystem::path;
 struct Handle {
@@ -75,17 +76,22 @@ void Finish(const Path& root, const std::wstring& token, int code) {
   { std::ofstream file(temporary, std::ios::binary); file << code; }
   MoveFileExW(temporary.c_str(), (directory / L"result.txt").c_str(), MOVEFILE_REPLACE_EXISTING);
 }
-int Failure(const Path& root, const std::wstring& message, bool headless) {
+int Failure(const Path& root, const std::wstring& message) {
   Log(root, L"failed: " + message);
-  if (!headless) MessageBoxW(nullptr, (message + L"\n\n诊断日志：" + (root / L"data" / L"context.log").wstring()).c_str(),
-      L"Codex 时区启动器", MB_OK | MB_ICONERROR);
   return 1;
 }
-int Verify(const Path& root) {
-  // Read-only native command. It only creates/cleans a suspended client.
+int InvokeCore(const Path& root, bool verify) {
   auto library = LoadLibraryExW((root / L"codex_timezone_core.dll").c_str(), nullptr,
       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-  if (!library) return Failure(root, L"无法加载原生组件。", true);
+  if (!library) return Failure(root, L"无法加载原生组件。");
+  if (!verify) {
+    using Run = int (__cdecl*)();
+    auto run = reinterpret_cast<Run>(GetProcAddress(library, "launcher_run_codex_operation"));
+    const int code = run ? run() : 1;
+    FreeLibrary(library);
+    return code == 0 ? 0 : Failure(root, L"无法处理 Codex 包操作。");
+  }
+  // Read-only preflight uses the same dispatch as the UI and never resumes Codex.
   using Call = char* (__cdecl*)(const char*);
   using Free = void (__cdecl*)(char*);
   using Version = unsigned int (__cdecl*)();
@@ -93,7 +99,7 @@ int Verify(const Path& root) {
   auto free_result = reinterpret_cast<Free>(GetProcAddress(library, "launcher_free"));
   auto version = reinterpret_cast<Version>(GetProcAddress(library, "launcher_abi_version"));
   if (!call || !free_result || !version || version() != 1) {
-    FreeLibrary(library); return Failure(root, L"原生组件接口不匹配。", true);
+    FreeLibrary(library); return Failure(root, L"原生组件接口不匹配。");
   }
   char* raw = call(R"({"version":1,"command":"check_launch","payload":{}})");
   const std::string result = raw ? raw : "{\"ok\":false}";
@@ -139,44 +145,54 @@ bool IsCodexIdentity(const std::wstring& package, const std::wstring& app_id) {
       package.compare(package.size() - suffix.size(), suffix.size(), suffix) == 0 && app_id == kApp;
 }
 bool IsInternalArgument(const std::wstring& argument) {
-  return argument.rfind(kChild, 0) == 0 || argument.rfind(kToken, 0) == 0;
+  return argument.rfind(kChild, 0) == 0 || argument.rfind(kToken, 0) == 0 ||
+      argument.rfind(kOperation, 0) == 0;
 }
 
 int Prepare(const std::vector<std::wstring>& arguments) {
+  // Only a one-shot Store Codex command needs package identity. Never put
+  // the Flutter UI, monitor, or Antigravity in that package at startup.
+  const bool verify = std::find(arguments.begin(), arguments.end(), L"--verify-launch") != arguments.end();
+  const bool operation = std::any_of(arguments.begin(), arguments.end(), [](const auto& arg) {
+    return arg.rfind(kOperation, 0) == 0;
+  });
+  if (!verify && !operation && !std::any_of(arguments.begin(), arguments.end(), IsInternalArgument)) return -1;
   const auto executable = Executable();
   const auto root = executable.parent_path();
-  const bool verify = std::find(arguments.begin(), arguments.end(), L"--verify-launch") != arguments.end();
-  if (!verify && std::find(arguments.begin(), arguments.end(), L"--preview") != arguments.end()) return -1;
+  if (verify && arguments.size() == 1) return InvokeCore(root, true);
+  if (!operation || verify) return Failure(root, L"无效的包操作参数。");
   std::wstring expected, token;
   for (const auto& arg : arguments) {
     if (arg.rfind(kChild, 0) == 0) expected = arg.substr(std::size(kChild) - 1);
     if (arg.rfind(kToken, 0) == 0) token = arg.substr(std::size(kToken) - 1);
   }
-  bool internal = std::any_of(arguments.begin(), arguments.end(), IsInternalArgument);
+  const bool internal = !expected.empty() || !token.empty();
+  if (arguments.size() != (internal ? 3u : 1u)) return Failure(root, L"包操作参数数量错误。");
   auto package = PackageName();
   bool correct = IsCodexIdentity(package, AppId());
   if (internal) {
     if (!ValidToken(token) || expected.empty() || !correct || package != expected ||
         !std::filesystem::is_directory(RunDirectory(root, token))) {
       Finish(root, token, 1);
-      return Failure(root, L"包身份交接校验失败，已停止自动重试。", verify);
+      return Failure(root, L"包身份交接校验失败，已停止自动重试。");
     }
     if (std::filesystem::exists(RunDirectory(root, token) / L"cancel")) {
-      Finish(root, token, 1); return Failure(root, L"包身份交接已超时，已停止启动。", verify);
+      Finish(root, token, 1); return Failure(root, L"包身份交接已超时，已停止启动。");
     }
   }
   if (correct) {
     Log(root, L"context_verified package=" + package);
-    int code = verify ? Verify(root) : -1;
-    Finish(root, token, code == -1 ? 0 : code);
+    if (internal) { std::ofstream marker(RunDirectory(root, token) / L"started"); marker << 1; }
+    const int code = InvokeCore(root, false);
+    Finish(root, token, code);
     return code;
   }
 
-  GUID guid{}; if (FAILED(CoCreateGuid(&guid))) return Failure(root, L"无法建立启动请求。", verify);
+  GUID guid{}; if (FAILED(CoCreateGuid(&guid))) return Failure(root, L"无法建立启动请求。");
   wchar_t guid_text[40]{}; StringFromGUID2(guid, guid_text, 40); token = guid_text;
   auto run = RunDirectory(root, token);
   std::error_code error; std::filesystem::create_directories(run, error);
-  if (error) return Failure(root, L"无法创建启动诊断目录。", verify);
+  if (error) return Failure(root, L"无法创建启动诊断目录。");
   std::wstring forwarded;
   for (const auto& arg : arguments) forwarded += L" " + QuoteWindows(arg);
   forwarded += L" " + QuoteWindows(std::wstring(kToken) + token);
@@ -197,7 +213,7 @@ int Prepare(const std::vector<std::wstring>& arguments) {
       L"}catch{[Console]::Error.WriteLine($_.Exception.Message);exit 1}";
   std::wstring system(32768, L'\0');
   UINT n = GetSystemDirectoryW(system.data(), static_cast<UINT>(system.size()));
-  if (!n || n >= system.size()) return Failure(root, L"无法定位 Windows PowerShell。", verify);
+  if (!n || n >= system.size()) return Failure(root, L"无法定位 Windows PowerShell。");
   system.resize(n);
   const auto powershell = Path(system) / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
   std::wstring command = QuoteWindows(powershell.wstring()) +
@@ -208,7 +224,7 @@ int Prepare(const std::vector<std::wstring>& arguments) {
   Handle input{CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes,
       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
   if (output.value == INVALID_HANDLE_VALUE || input.value == INVALID_HANDLE_VALUE)
-    return Failure(root, L"无法准备启动日志。", verify);
+    return Failure(root, L"无法准备启动日志。");
   STARTUPINFOW startup{}; startup.cb = sizeof(startup);
   startup.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES; startup.wShowWindow = SW_HIDE;
   startup.hStdInput = input.value; startup.hStdOutput = output.value; startup.hStdError = output.value;
@@ -216,25 +232,32 @@ int Prepare(const std::vector<std::wstring>& arguments) {
   Log(root, L"context_requested");
   if (!CreateProcessW(powershell.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
       nullptr, root.c_str(), &startup, &information))
-    return Failure(root, L"无法启动包身份引导程序，Windows 错误 " + std::to_wstring(GetLastError()), verify);
+    return Failure(root, L"无法启动包身份引导程序，Windows 错误 " + std::to_wstring(GetLastError()));
   Handle process{information.hProcess}, thread{information.hThread};
+  // The initial handoff is bounded separately from user-confirmed repair and
+  // Dream Skin, which may legitimately take several minutes.
   auto deadline = GetTickCount64() + 45000;
+  bool started = false;
   bool helper_done = false;
   while (GetTickCount64() < deadline) {
     int code = -1;
     { std::ifstream result(run / L"result.txt"); if (result >> code) {
         Log(root, L"context_handoff_result=" + std::to_wstring(code)); return code == 0 ? 0 : 1;
     } }
+    if (!started && std::filesystem::exists(run / L"started")) {
+      started = true;
+      deadline = GetTickCount64() + 600000;
+    }
     if (!helper_done && WaitForSingleObject(process.value, 0) == WAIT_OBJECT_0) {
       DWORD exit_code = 1; GetExitCodeProcess(process.value, &exit_code); helper_done = true;
       if (exit_code == 10) {
-        Log(root, L"no_registered_store_package"); return verify ? Verify(root) : -1;
+        return Failure(root, L"未找到已注册的 Codex 客户端。");
       }
-      if (exit_code != 0) return Failure(root, L"Windows 包身份引导失败（退出码 " + std::to_wstring(exit_code) + L"），请检查 " + (run / L"bootstrap.log").wstring(), verify);
+      if (exit_code != 0) return Failure(root, L"Windows 包身份引导失败（退出码 " + std::to_wstring(exit_code) + L"），请检查 " + (run / L"bootstrap.log").wstring());
     }
     Sleep(100);
   }
   { std::ofstream cancelled(run / L"cancel"); cancelled << "timeout"; }
-  return Failure(root, L"包身份交接超时，已有 Codex 未受影响。", verify);
+  return Failure(root, L"等待 Codex 操作超时，请查看启动日志后确认状态。");
 }
 }
